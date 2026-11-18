@@ -89,6 +89,7 @@ public class LibraryActivity extends Activity {
         Skin.apply(this);
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_library);
+        Skin.reachableActionBar(this);   // this screen sets up its own title bar rather than calling Skin.decorate
 
         serverHostPort = getIntent().getStringExtra("server_host_port");
         playerId = getIntent().getStringExtra("player_id");

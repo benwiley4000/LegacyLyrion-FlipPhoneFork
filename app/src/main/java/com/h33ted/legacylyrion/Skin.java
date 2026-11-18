@@ -1,6 +1,7 @@
 package com.h33ted.legacylyrion;
 
 import android.app.ActionBar;
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.content.Context;
 import android.content.res.Resources;
@@ -156,8 +157,29 @@ final class Skin {
         }
     }
 
+    /**
+     * Lets the D-pad reach the action bar. Since Android 5 the bar's containers (the ActionBarContainer and the
+     * Toolbar inside it) are flagged "touchscreen blocks focus", which on a phone that declares a touchscreen
+     * (a flip phone with a virtual mouse does) keeps directional navigation out of the bar: Up stops at the top
+     * of the content. Clearing the flags leaves the bar as it is. Call after setContentView().
+     */
+    @TargetApi(21)
+    static void reachableActionBar(Activity a) {
+        if (android.os.Build.VERSION.SDK_INT >= 21) unblock(a.getWindow().getDecorView(), a.findViewById(android.R.id.content));
+    }
+
+    /** Clears the flag on every container below this view, except in the app's own content. */
+    @TargetApi(21)
+    private static void unblock(View v, View content) {
+        if (v == content || !(v instanceof ViewGroup)) return;
+        ViewGroup g = (ViewGroup) v;
+        g.setTouchscreenBlocksFocus(false);
+        for (int i = 0; i < g.getChildCount(); i++) unblock(g.getChildAt(i), content);
+    }
+
     /** After setContentView(): window background and title bar in the skin's own style. */
     static void decorate(final Activity a, String title, String subtitle, boolean up) {
+        reachableActionBar(a);
         if (sense(a)) {
             int bkg = id(a, senseLight(a) ? "common_app_bkg" : "common_app_bkg_dark", "drawable");
             if (bkg != 0) a.getWindow().setBackgroundDrawableResource(bkg);
