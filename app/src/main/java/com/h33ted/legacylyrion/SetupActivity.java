@@ -1,5 +1,8 @@
 package com.h33ted.legacylyrion;
 
+import org.benwiley.ztesoftkeys.ZteSoftKeys;
+import android.view.KeyEvent;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -175,6 +178,24 @@ public class SetupActivity extends Activity {
         setContentView(sv);
         Skin.decorate(this, "Set up LegacyLyrion", null, false);
         scan();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ZteSoftKeys.initialize(this);
+        ZteSoftKeys.set(
+            this,
+            null,
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, "Back")
+        );
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        ZteSoftKeys.deinitialize();
     }
 
     // ------------------------------------------------------------------ discovery

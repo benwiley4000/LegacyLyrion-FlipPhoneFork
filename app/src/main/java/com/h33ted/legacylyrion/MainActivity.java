@@ -1,5 +1,8 @@
 package com.h33ted.legacylyrion;
 
+import org.benwiley.ztesoftkeys.ZteSoftKeys;
+import android.view.KeyEvent;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -49,6 +52,12 @@ public class MainActivity extends Activity {
     private String shownPlayer;
     private final List<Item> queue = new ArrayList<Item>();
     private BaseAdapter queueAdapter;
+
+    private boolean openedFromNotification;
+
+    private void checkEntrySource(Intent intent) {
+        openedFromNotification = "notification".equals(intent.getStringExtra("entry_source"));
+    }
 
     private final Runnable poller = new Runnable() {
         @Override
@@ -337,11 +346,29 @@ public class MainActivity extends Activity {
                 return true;
             }
         });
+        checkEntrySource(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+
+        setIntent(intent);
+        checkEntrySource(intent);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        ZteSoftKeys.initialize(this);
+        ZteSoftKeys.set(
+            this,
+            openedFromNotification
+                ? new ZteSoftKeys.Key(KeyEvent.KEYCODE_SOFT_LEFT, "Home")
+                : new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, "Back"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_MENU, "Options")
+        );
         hp = Prefs.hostPort(this);
         pid = Prefs.player(this);
         running = true;
@@ -353,9 +380,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        ZteSoftKeys.deinitialize();
         running = false;
         h.removeCallbacks(poller);
         h.removeCallbacks(ticker);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_SOFT_LEFT) {
+            Nav.goHome(this);
+            return true;
+        }
+
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override

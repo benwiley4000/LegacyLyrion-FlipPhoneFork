@@ -209,6 +209,10 @@ final class Nav {
         a.startActivity(new Intent(a, MainActivity.class));
     }
 
+    static void goHome(Activity a) {
+        a.startActivity(new Intent(a, HomeActivity.class));
+    }
+
     static void library(Activity a) {
         Intent i = new Intent(a, LibraryActivity.class);
         i.putExtra("server_host_port", Prefs.hostPort(a));

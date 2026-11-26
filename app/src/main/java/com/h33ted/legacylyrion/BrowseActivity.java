@@ -1,5 +1,8 @@
 package com.h33ted.legacylyrion;
 
+import org.benwiley.ztesoftkeys.ZteSoftKeys;
+import android.view.KeyEvent;
+
 import android.app.Activity;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -105,12 +108,20 @@ public class BrowseActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ZteSoftKeys.initialize(this);
+        ZteSoftKeys.set(
+            this,
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_SOFT_LEFT, "Playing"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, "Back")
+        );
         mini.start();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        ZteSoftKeys.deinitialize();
         mini.stop();
     }
 
@@ -121,6 +132,16 @@ public class BrowseActivity extends Activity {
             return true;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_SOFT_LEFT) {
+            Nav.nowPlaying(this);
+            return true;
+        }
+
+        return super.onKeyDown(keyCode, event);
     }
 
     private static JSONArray parse(String s) {

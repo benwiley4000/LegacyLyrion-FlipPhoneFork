@@ -1,5 +1,8 @@
 package com.h33ted.legacylyrion;
 
+import org.benwiley.ztesoftkeys.ZteSoftKeys;
+import android.view.KeyEvent;
+
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -122,6 +125,13 @@ public class HomeActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        ZteSoftKeys.initialize(this);
+        ZteSoftKeys.set(
+            this,
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_SOFT_LEFT, "Playing"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_MENU, "Options")
+        );
         if (mini == null) return;
         loadPrefs();
         mini.start();
@@ -130,6 +140,7 @@ public class HomeActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        ZteSoftKeys.deinitialize();
         if (mini != null) mini.stop();
     }
 
@@ -140,6 +151,16 @@ public class HomeActivity extends Activity {
             return;
         }
         super.onBackPressed();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_SOFT_LEFT) {
+            Nav.nowPlaying(this);
+            return true;
+        }
+
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override

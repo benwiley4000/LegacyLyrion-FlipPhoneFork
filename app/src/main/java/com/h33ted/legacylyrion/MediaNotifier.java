@@ -257,13 +257,25 @@ final class MediaNotifier {
     @SuppressWarnings("deprecation")
     private Notification build() {
         String fallbackText = artist + " - " + title;
+        Intent contentIntent = new Intent(svc, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra("entry_source", "notification");
+
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+
+        if (Build.VERSION.SDK_INT >= 23) {
+            piFlags |= PendingIntent.FLAG_IMMUTABLE;
+        }
+
         Notification.Builder b = new Notification.Builder(svc)
                 .setSmallIcon(R.drawable.ic_stat_legacylyrion)
                 .setContentText(fallbackText)
                 .setOngoing(true)
                 .setWhen(0)
                 .setContentIntent(PendingIntent.getActivity(svc, 0,
-                        new Intent(svc, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), 0));
+                        new Intent(svc, MainActivity.class)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            .putExtra("entry_source", "notification"), piFlags));
         if (!Prefs.notifCompatMode(svc)) {
             b = b.setContent(views(R.layout.notif_small));
         }
