@@ -6,6 +6,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.media.audiofx.AudioEffect;
@@ -131,6 +132,16 @@ public class SlimProtoService extends Service {
             }
         }
         return START_STICKY;
+    }
+
+    /** Changes the local player's temporary audio-focus duck without touching server volume. */
+    void setPlaybackDucked(final boolean ducked) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                playback.setDucked(ducked);
+            }
+        });
     }
 
     @Override
@@ -591,7 +602,15 @@ public class SlimProtoService extends Service {
                 } else if (audioSessionId != 0) {
                     mp.setAudioSessionId(audioSessionId);   // the next track keeps the same session, so effects carry on
                 }
-                mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+                if (Build.VERSION.SDK_INT >= 21) {
+                    AudioAttributes attributes = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build();
+                    mp.setAudioAttributes(attributes);
+                } else {
+                    mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+                }
                 mp.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
                 mp.setVolume(gain, gain);
                 if (login != null) {   // password-protected server: the stream needs the login too

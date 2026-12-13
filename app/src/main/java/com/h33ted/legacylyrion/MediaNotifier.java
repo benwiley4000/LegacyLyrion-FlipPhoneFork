@@ -3,11 +3,12 @@ package com.h33ted.legacylyrion;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadataRetriever;
 import android.media.RemoteControlClient;
@@ -34,14 +35,15 @@ final class MediaNotifier {
     static final String ACTION_PAUSE = "com.h33ted.legacylyrion.PAUSE";
     static final String ACTION_PLAY = "com.h33ted.legacylyrion.PLAY";
 
-    private final Service svc;
+    private final SlimProtoService svc;
     private final int notifId;
     private final Handler h = new Handler();
     private final ExecutorService artExec = Executors.newSingleThreadExecutor();
     private final AudioManager am;
     private final ComponentName buttonReceiver;
     private RemoteControlClient rcc;
-    private boolean running, inFlight, playing, hasFocus, resumeAfterFocusGain;
+    private boolean running, inFlight, playing, focusRequested, resumeAfterFocusGain;
+    private Object focusRequest;
     private String title = "LegacyLyrion", artist = "Ready", album = "", artUrl;
     private long durationMs;
     private boolean wasPlaying;
@@ -59,24 +61,47 @@ final class MediaNotifier {
     private final AudioManager.OnAudioFocusChangeListener focus = new AudioManager.OnAudioFocusChangeListener() {
         @Override
         public void onAudioFocusChange(int change) {
-            if (change == AudioManager.AUDIOFOCUS_LOSS
-                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
-                hasFocus = false;
-                // another app started playing: pause like a stock player would (only for this phone's player)
-                if (isLocal() && playing) {
-                    resumeAfterFocusGain = change != AudioManager.AUDIOFOCUS_LOSS;
-                    command(ACTION_PAUSE);
-                }
-            }
-            if (change == AudioManager.AUDIOFOCUS_GAIN && resumeAfterFocusGain) {
-                resumeAfterFocusGain = false;
-                if (isLocal()) command(ACTION_PLAY);
+            switch (change) {
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                    // Keep the focus request active. The app, not Android, performs the volume fade.
+                    focusRequested = true;
+                    if (isLocal()) svc.setPlaybackDucked(true);
+                    break;
+
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                    // A full transient loss still pauses; it is distinct from a duck request.
+                    focusRequested = true; // the request remains on the focus stack until GAIN
+                    svc.setPlaybackDucked(false);
+                    if (isLocal() && playing) {
+                        resumeAfterFocusGain = true;
+                        playing = false;
+                        command(ACTION_PAUSE);
+                    }
+                    break;
+
+                case AudioManager.AUDIOFOCUS_LOSS:
+                    focusRequested = false;
+                    resumeAfterFocusGain = false;
+                    svc.setPlaybackDucked(false);
+                    if (isLocal() && playing) {
+                        playing = false;
+                        command(ACTION_PAUSE);
+                    }
+                    break;
+
+                case AudioManager.AUDIOFOCUS_GAIN:
+                    focusRequested = true;
+                    svc.setPlaybackDucked(false);
+                    if (resumeAfterFocusGain) {
+                        resumeAfterFocusGain = false;
+                        if (isLocal()) command(ACTION_PLAY);
+                    }
+                    break;
             }
         }
     };
 
-    MediaNotifier(Service s, int id) {
+    MediaNotifier(SlimProtoService s, int id) {
         svc = s;
         notifId = id;
         am = (AudioManager) s.getSystemService(Context.AUDIO_SERVICE);
@@ -113,13 +138,62 @@ final class MediaNotifier {
         } catch (Throwable ignored) {}
     }
 
+    /** API 26+: opt out of platform auto-ducking so we can apply our own MediaPlayer fade. */
+    private static final class Api26 {
+        static Object createRequest(AudioManager.OnAudioFocusChangeListener listener, Handler handler) {
+            AudioAttributes attributes = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build();
+
+            return new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attributes)
+                    // This requests the focus callback rather than automatic system attenuation.
+                    .setWillPauseWhenDucked(true)
+                    .setOnAudioFocusChangeListener(listener, handler)
+                    .build();
+        }
+
+        static int request(AudioManager manager, Object request) {
+            return manager.requestAudioFocus((AudioFocusRequest) request);
+        }
+
+        static void abandon(AudioManager manager, Object request) {
+            manager.abandonAudioFocusRequest((AudioFocusRequest) request);
+        }
+    }
+
+    private int requestFocus() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (focusRequest == null) {
+                focusRequest = Api26.createRequest(focus, h);
+            }
+            return Api26.request(am, focusRequest);
+        }
+
+        return am.requestAudioFocus(
+                focus,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN
+        );
+    }
+
+    private void abandonFocus() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            if (focusRequest != null) Api26.abandon(am, focusRequest);
+        } else {
+            am.abandonAudioFocus(focus);
+        }
+        focusRequested = false;
+    }
+
     void stop() {
         running = false;
         h.removeCallbacks(tick);
         try {
             if (rcc != null) am.unregisterRemoteControlClient(rcc);
             am.unregisterMediaButtonEventReceiver(buttonReceiver);
-            am.abandonAudioFocus(focus);
+            abandonFocus();
         } catch (Throwable ignored) {}
         artExec.shutdownNow();
     }
@@ -206,9 +280,8 @@ final class MediaNotifier {
                         });
                     }
                 }
-                if (playing && isLocal() && !hasFocus) {
-                    hasFocus = am.requestAudioFocus(focus, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
-                            == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+                if (playing && isLocal() && !focusRequested) {
+                    focusRequested = requestFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
                 }
                 if (Prefs.notifCompatMode(svc) && title.equals(newTitle) && artist.equals(newArtist) && album.equals(newAlbum)) {
                     return;

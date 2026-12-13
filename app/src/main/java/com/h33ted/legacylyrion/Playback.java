@@ -70,8 +70,27 @@ final class Playback {
     private Stream next;               // the track after it, being fetched or ready
     private boolean curPrepared, curAuto, curStarted, curDone, curEnded, nextReady;
     private long endedAt;
+    private static final float DUCK_LEVEL = 0.2f;
+    private static final long DUCK_DOWN_MS = 200L;
+    private static final long DUCK_UP_MS = 350L;
+    private static final long DUCK_FRAME_MS = 16L;
+
     private float gain = 1.0f;
     private boolean muted;
+    private float duckGain = 1.0f;
+    private float duckStartGain = 1.0f;
+    private float duckTargetGain = 1.0f;
+    private long duckStartedAt;
+    private long duckDurationMs;
+    private boolean duckTransitioning;
+
+    private final Runnable duckTask = new Runnable() {
+        @Override
+        public void run() {
+            updateDuck();
+        }
+    };
+
     private final Runnable tickTask = new Runnable() {
         @Override
         public void run() {
@@ -228,8 +247,64 @@ final class Playback {
         applyLevel();
     }
 
+    /**
+     * Applies or removes a temporary audio-focus duck. This is deliberately independent of the
+     * server volume and ResumeSync mute state, so both continue to work while ducked.
+     * All calls are made on the main thread through SlimProtoService.setPlaybackDucked().
+     */
+    void setDucked(boolean ducked) {
+        long now = duckNow();
+        updateDuckGain(now);
+        host.cancelLater(duckTask);
+
+        float target = ducked ? DUCK_LEVEL : 1.0f;
+        if (Math.abs(target - duckGain) < 0.0001f) {
+            duckGain = target;
+            duckTransitioning = false;
+            applyLevel();
+            return;
+        }
+
+        duckStartGain = duckGain;
+        duckTargetGain = target;
+        duckStartedAt = now;
+        duckDurationMs = ducked ? DUCK_DOWN_MS : DUCK_UP_MS;
+        duckTransitioning = true;
+        applyLevel();
+        host.later(duckTask, DUCK_FRAME_MS);
+    }
+
+    private void updateDuck() {
+        updateDuckGain(duckNow());
+        applyLevel();
+        if (duckTransitioning) host.later(duckTask, DUCK_FRAME_MS);
+    }
+
+    private long duckNow() {
+        return System.nanoTime() / 1000000L;
+    }
+
+    private void updateDuckGain(long now) {
+        if (!duckTransitioning) return;
+
+        float t = (now - duckStartedAt) / (float) duckDurationMs;
+        if (t >= 1.0f) {
+            duckGain = duckTargetGain;
+            duckTransitioning = false;
+            return;
+        }
+        if (t <= 0.0f) {
+            duckGain = duckStartGain;
+            return;
+        }
+
+        // Smoothstep: zero slope at both ends of the transition.
+        float eased = t * t * (3.0f - 2.0f * t);
+        duckGain = duckStartGain + (duckTargetGain - duckStartGain) * eased;
+    }
+
     private float level() {
-        return muted ? 0.0f : gain;
+        return (muted ? 0.0f : gain) * duckGain;
     }
 
     private void applyLevel() {
