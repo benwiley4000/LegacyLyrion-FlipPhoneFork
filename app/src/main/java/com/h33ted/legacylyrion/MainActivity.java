@@ -13,6 +13,7 @@ import android.content.Intent;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.SystemClock;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -55,6 +56,60 @@ public class MainActivity extends Activity {
 
     private boolean openedFromNotification;
 
+    // D-pad edits on a focused SeekBar call onProgressChanged(user=true) but never fire
+    // onStart/StopTrackingTouch, so they are tracked here: an uncommitted local edit, commands still
+    // in flight, and when the last command finished (a poll that started earlier may carry stale values).
+    private static final long SEEK_KEY_DELAY = 500, VOL_KEY_DELAY = 250;
+    private boolean seekKeyEdit, volKeyEdit, volKeyScheduled;
+    private int seekPending, volPending;
+    private long seekSettledAt, volSettledAt;
+
+    private boolean seekEditing() { return seeking || seekKeyEdit; }
+
+    private final Runnable commitSeek = new Runnable() {
+        @Override
+        public void run() {
+            seekKeyEdit = false;
+            sendSeek(seek.getProgress());
+        }
+    };
+
+    private final Runnable commitVolume = new Runnable() {
+        @Override
+        public void run() {
+            if (volPending > 0) {   // one at a time, so replies can't land out of order
+                h.postDelayed(this, 100);
+                return;
+            }
+            volKeyScheduled = false;
+            volKeyEdit = false;
+            sendVolume(volume.getProgress());
+        }
+    };
+
+    private void sendSeek(int secs) {
+        elapsed = secs;
+        seekPending++;
+        send(Rpc.cmd("time", String.valueOf(secs)), new Runnable() {
+            @Override
+            public void run() {
+                seekPending--;
+                seekSettledAt = SystemClock.uptimeMillis();
+            }
+        });
+    }
+
+    private void sendVolume(int vol) {
+        volPending++;
+        send(Rpc.cmd("mixer", "volume", String.valueOf(vol)), new Runnable() {
+            @Override
+            public void run() {
+                volPending--;
+                volSettledAt = SystemClock.uptimeMillis();
+            }
+        });
+    }
+
     private void checkEntrySource(Intent intent) {
         openedFromNotification = "notification".equals(intent.getStringExtra("entry_source"));
     }
@@ -70,7 +125,7 @@ public class MainActivity extends Activity {
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
-            if (playing && !seeking && duration > 0) {
+            if (playing && !seekEditing() && duration > 0) {
                 elapsed = Math.min(duration, elapsed + 1);
                 showTime();
             }
@@ -270,34 +325,53 @@ public class MainActivity extends Activity {
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                if (user) elapsedTxt.setText(fmt(p));
+                if (!user) return;
+                elapsedTxt.setText(fmt(p));
+                if (!seeking) {   // d-pad: no touch tracking, so commit once the key presses stop
+                    seekKeyEdit = true;
+                    elapsed = p;
+                    h.removeCallbacks(commitSeek);
+                    h.postDelayed(commitSeek, SEEK_KEY_DELAY);
+                }
             }
 
             @Override
             public void onStartTrackingTouch(SeekBar s) {
+                h.removeCallbacks(commitSeek);
+                seekKeyEdit = false;
                 seeking = true;
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar s) {
                 seeking = false;
-                elapsed = s.getProgress();
-                send(Rpc.cmd("time", String.valueOf(s.getProgress())));
+                sendSeek(s.getProgress());
             }
         });
         volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
-            public void onProgressChanged(SeekBar s, int p, boolean user) {}
+            public void onProgressChanged(SeekBar s, int p, boolean user) {
+                if (user && !volTouch) {   // d-pad: send at most every VOL_KEY_DELAY while a key is held
+                    volKeyEdit = true;
+                    if (!volKeyScheduled) {
+                        volKeyScheduled = true;
+                        h.postDelayed(commitVolume, VOL_KEY_DELAY);
+                    }
+                }
+            }
 
             @Override
             public void onStartTrackingTouch(SeekBar s) {
+                h.removeCallbacks(commitVolume);
+                volKeyScheduled = false;
+                volKeyEdit = false;
                 volTouch = true;
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar s) {
                 volTouch = false;
-                send(Rpc.cmd("mixer", "volume", String.valueOf(s.getProgress())));
+                sendVolume(s.getProgress());
             }
         });
 
@@ -436,9 +510,15 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
 
     private void send(JSONArray cmd) {
+        send(cmd, null);
+    }
+
+    /** {@code after} runs when the command has finished, before the follow-up poll is scheduled. */
+    private void send(JSONArray cmd, final Runnable after) {
         Rpc.call(hp, pid, cmd, new Rpc.Callback() {
             @Override
             public void done(JSONObject r, Exception e) {
+                if (after != null) after.run();
                 if (e != null) Toast.makeText(MainActivity.this, "Command failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
                 h.removeCallbacks(poller);
                 h.postDelayed(poller, 400);
@@ -467,7 +547,7 @@ public class MainActivity extends Activity {
     }
 
     private void showTime() {
-        if (!seeking) {
+        if (!seekEditing()) {
             seek.setMax(Math.max(1, (int) duration));
             seek.setProgress((int) elapsed);
             elapsedTxt.setText(fmt((int) elapsed));
@@ -482,6 +562,7 @@ public class MainActivity extends Activity {
     private void poll() {
         if (inFlight) return;
         inFlight = true;
+        final long started = SystemClock.uptimeMillis();
         Rpc.call(hp, pid, Rpc.cmd("status", "-", "1", "tags:alcdKN"), new Rpc.Callback() {
             @Override
             public void done(JSONObject r, Exception e) {
@@ -498,13 +579,17 @@ public class MainActivity extends Activity {
                 }
                 playing = "play".equals(r.optString("mode"));
                 btnPlay.setGlyph(playing ? GlyphView.PAUSE : GlyphView.PLAY);
-                elapsed = r.optDouble("time", 0);
+                // Don't let server values clobber a local adjustment: skip while one is being edited or
+                // in flight, and for any poll that started before the last command finished.
+                if (!(seekEditing() || seekPending > 0 || started < seekSettledAt)) elapsed = r.optDouble("time", 0);
                 duration = r.optDouble("duration", 0);
                 showTime();
                 shuffle = r.optInt("playlist shuffle", 0);
                 repeat = r.optInt("playlist repeat", 0);
                 showModes();
-                if (!volTouch) volume.setProgress(Math.abs(r.optInt("mixer volume", 0)));
+                if (!(volTouch || volKeyEdit || volPending > 0 || started < volSettledAt)) {
+                    volume.setProgress(Math.abs(r.optInt("mixer volume", 0)));
+                }
                 int tracks = r.optInt("playlist_tracks", 0);
                 int cur = r.optInt("playlist_cur_index", -1);
 
