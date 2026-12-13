@@ -67,6 +67,25 @@ public class SlimProtoService extends Service {
     private WifiManager.WifiLock wifiLock;
     private MediaNotifier notifier;
 
+    /**
+     * Starts (or points at the server now in use) the phone's player, or stops it when the phone is not a
+     * player on this server. Called when a server is opened and when the app moves to another one by itself.
+     */
+    static void start(Context c) {
+        if (!Prefs.phonePlayer(c)) {
+            c.stopService(new Intent(c, SlimProtoService.class));
+            return;
+        }
+        int port = 9000;
+        try {
+            port = Integer.parseInt(Prefs.port(c));
+        } catch (Exception ignored) {}
+        Intent svc = new Intent(c, SlimProtoService.class);
+        svc.putExtra("server_ip", Prefs.host(c));
+        svc.putExtra("server_http_port", port);
+        c.startService(svc);
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -85,6 +104,14 @@ public class SlimProtoService extends Service {
         notifier = new MediaNotifier(this, NOTIF_ID);
         startForeground(NOTIF_ID, notifier.initial());
         notifier.start();
+
+        // lets ResumeSync tell how far this phone has really played when the server stops answering
+        ResumeSync.setPlayhead(new ResumeSync.Playhead() {
+            @Override
+            public long ms(String player) {
+                return isOwnMac(SlimProtoService.this, player) ? playback.playheadMs() : -1;
+            }
+        });
 
         // silent while ResumeSync decides what a newly chosen server should be playing (it may already have begun
         // before this service was started, so ask as well as listen)
@@ -147,6 +174,7 @@ public class SlimProtoService extends Service {
     @Override
     public void onDestroy() {
         ResumeSync.setMuteListener(null);
+        ResumeSync.setPlayhead(null);
         if (notifier != null) notifier.stop();
         generation++;
         closeSocket();
@@ -269,7 +297,7 @@ public class SlimProtoService extends Service {
         return d.equalsIgnoreCase(id) || BridgeLink.mac(d).equalsIgnoreCase(id);
     }
 
-    private static synchronized String directMac(Context c) {
+    static synchronized String directMac(Context c) {
         if (sMac != null) return sMac;
         SharedPreferences p = c.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE);
         String m = p.getString("player_mac", null);

@@ -77,6 +77,7 @@ final class Playback {
 
     private float gain = 1.0f;
     private boolean muted;
+    private Stream spared;             // the stream that was audibly playing when the mute began: it is not the wrong track
     private float duckGain = 1.0f;
     private float duckStartGain = 1.0f;
     private float duckTargetGain = 1.0f;
@@ -241,8 +242,18 @@ final class Playback {
      * Silences the output without touching the server's idea of the volume (or of what is playing): streams
      * keep running and any that start while muted start silent. {@link ResumeSync} uses it to keep the wrong
      * track from being heard while it works out what the new server should be playing.
+     *
+     * What is already playing when the mute begins is left alone, and plays on until a stream replaces it: when
+     * the connection to a server was lost with the rest of the track in the phone's buffer, that is the right
+     * music, and silencing it would only add to the gap before the new stream is ready.
      */
     void mute(boolean on) {
+        if (!on) {
+            spared = null;
+        } else if (!muted) {   // only at the start: a stream that began while muted must stay silent
+            Stream c = cur;
+            spared = c != null && curStarted && c.isPlaying() ? c : null;
+        }
         muted = on;
         applyLevel();
     }
@@ -307,10 +318,15 @@ final class Playback {
         return (muted ? 0.0f : gain) * duckGain;
     }
 
+    /** The level of one stream: a spared one is not muted, but it is still ducked like every other. */
+    private float levelOf(Stream s) {
+        return s == spared ? gain * duckGain : level();
+    }
+
     private void applyLevel() {
         Stream c = cur, n = next;
-        if (c != null) c.setVolume(level());
-        if (n != null) n.setVolume(level());
+        if (c != null) c.setVolume(levelOf(c));
+        if (n != null) n.setVolume(levelOf(n));
     }
 
     /** For STAT, from any thread: how far into the current track, 0 when nothing is playing. */
@@ -320,12 +336,25 @@ final class Playback {
         return c.isPlaying() ? Math.max(0, c.position()) : 0;
     }
 
+    /**
+     * For {@link ResumeSync}, from any thread: how far into the stream that is on the go the phone has really
+     * played, or -1 when nothing is audibly playing. Unlike {@link #elapsedMs()} it tells "not playing" from
+     * "at the start", and it keeps counting from the buffer while the connection to the server is down.
+     */
+    long playheadMs() {
+        Stream c = cur;
+        if (c == null || !c.isPlaying()) return -1;
+        int p = c.position();
+        return p < 0 ? -1 : p;
+    }
+
     /** Stops everything (a flush, a skip, the service going away). */
     void releaseAll() {
         host.cancelLater(tickTask);
         Stream a = cur, b = next;
         cur = null;
         next = null;
+        spared = null;
         curPrepared = curStarted = curDone = curEnded = nextReady = false;
         if (a != null || b != null) host.idle();
         if (a != null) a.release();

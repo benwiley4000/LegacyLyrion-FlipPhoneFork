@@ -97,8 +97,8 @@ public class SetupActivity extends Activity {
             lost.setSingleLine(false);
             lost.setTextColor(Ui.accent(this));
             lost.setPadding(0, 0, 0, Ui.dp(this, 12));
-            lost.setText("Lost connection to " + lostName + ". Choose a server to carry on: if it is the same Lyrion server "
-                    + "under another address, the music picks up where it left off.");
+            lost.setText("Connection to " + lostName + " failed, and no other server could carry on by itself. Choose a "
+                    + "server: if it is the same Lyrion server under another address, the music picks up where it left off.");
             root.addView(lost);
         }
 

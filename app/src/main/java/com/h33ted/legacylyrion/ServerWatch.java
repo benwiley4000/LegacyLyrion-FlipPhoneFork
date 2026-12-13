@@ -17,13 +17,18 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Notices that the server in use has gone away (the phone left the Wi-Fi, the server's address stopped
- * working) and, if one of the other saved servers can be reached from where the phone is now, offers to
- * go there: a dialog if the app is in front, a notification if it is not, both leading to the find server
- * screen. Choosing a server there carries the music over ({@link ResumeSync}).
+ * working) and, if one of the other saved servers can be reached from where the phone is now, goes there by
+ * itself when it can take the music over: it is the same Lyrion server under another address, and the session
+ * is picked up where it was ({@link ResumeSync#handOff}), so moving from one Wi-Fi network to another goes
+ * unnoticed. Only when no server could continue the session is the user told, always, whether other servers
+ * can be reached or not: a dialog if the app is in front, a notification if it is not, both leading to the
+ * find server screen. Choosing a server there carries the music over too ({@link ResumeSync}).
  *
  * Nothing here depends on how the phone connects as a player. There are two kinds of hints that something
  * is wrong, and both are reported by the code that sees them: a JSON-RPC request that could not connect
@@ -42,6 +47,7 @@ final class ServerWatch {
     private static final long QUIET_LINK_MS = 30000;       // ... and link failures this long: a blocked player port fails forever
     private static final long RESCAN_MS = 8000;            // while gone: how often another server is looked for
     private static final long GIVE_UP_MS = 5 * 60 * 1000;  // ... and for how long
+    private static final long NOTIFY_AFTER_MS = 10000;     // nothing else reachable: tell the user after this long (mobile data may only need a moment)
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Object LOCK = new Object();
@@ -53,9 +59,10 @@ final class ServerWatch {
     private static long episode;                   // changes whenever a look at the server starts or ends; older looks stop
     private static String watchKey = "", lostName = "";
     private static boolean pending;                // an offer has not been answered yet
-    private static List<String> offered = new ArrayList<String>();
+    private static List<String> offered = new ArrayList<String>();   // the names of the reachable servers the offer lists; may be none
     private static AlertDialog dialog;             // UI thread only
     private static Activity dialogHost;            // the screen it was shown on
+    private static String dialogText = "";         // what it says
 
     private ServerWatch() {}
 
@@ -207,7 +214,11 @@ final class ServerWatch {
         // the music stops where the connection did, whatever the polls say about it from here on
         ResumeSync.freeze(address, since);
 
-        long until = ResumeSync.now() + GIVE_UP_MS;
+        long lostAt = ResumeSync.now();
+        long until = lostAt + GIVE_UP_MS;
+        boolean told = false;                         // the user has been told the connection failed
+        List<String> toldNames = new ArrayList<String>();   // which servers that message named
+        Set<String> cannot = new HashSet<String>();   // servers that showed they can't take this session over: no use asking again
         while (watching(gen) && ResumeSync.now() < until) {
             if (Reach.check(address) != Reach.DOWN) {   // it came back by itself
                 synchronized (LOCK) {
@@ -216,12 +227,44 @@ final class ServerWatch {
                 return;
             }
             List<Servers.Server> others = reachableOthers(lostKey);
-            if (!others.isEmpty()) {
-                offer(gen, others);
-                return;
+            // First choice: carry on from another server without bothering anyone
+            for (Servers.Server s : others) {
+                if (cannot.contains(s.key())) continue;
+                if (!watching(gen)) return;
+                int r = ResumeSync.handOff(app, s, gate(gen));
+                if (r == ResumeSync.HANDED_OFF) return;   // the phone is on that server now; the episode is over
+                if (r == ResumeSync.NOT_POSSIBLE) cannot.add(s.key());
             }
-            // a phone that just left the Wi-Fi may need a few seconds for mobile data: look again
+            if (!watching(gen)) return;
+
+            // Nothing could carry on. Others reachable: say so at once, the choice is the user's. None: a phone
+            // that just left the Wi-Fi may need a few seconds for mobile data, so the news waits a little. Either
+            // way the look goes on, and a server that can take over later still does, withdrawing the message.
+            List<String> names = new ArrayList<String>();
+            for (Servers.Server s : others) names.add(s.name);
+            if (!told && (!others.isEmpty() || ResumeSync.now() - lostAt >= NOTIFY_AFTER_MS)) {
+                told = offer(gen, names);
+                toldNames = names;
+            } else if (told && !names.equals(toldNames) && isPending()) {
+                offer(gen, names);   // what can be reached changed while the message stood unanswered
+                toldNames = names;
+            }
             Thread.sleep(RESCAN_MS);
+        }
+    }
+
+    private static ResumeSync.Gate gate(final long gen) {
+        return new ResumeSync.Gate() {
+            @Override
+            public boolean open() {
+                return watching(gen);
+            }
+        };
+    }
+
+    private static boolean isPending() {
+        synchronized (LOCK) {
+            return pending;
         }
     }
 
@@ -244,20 +287,34 @@ final class ServerWatch {
 
     // ------------------------------------------------------------------ the offer
 
-    private static void offer(long gen, List<Servers.Server> others) {
+    /** Tells the user the connection failed and nothing could carry on. False if the episode is over meanwhile. */
+    private static boolean offer(long gen, List<String> names) {
         synchronized (LOCK) {
-            if (episode != gen) return;
-            offered = new ArrayList<String>();
-            for (Servers.Server s : others) offered.add(s.name);
+            if (episode != gen) return false;
+            offered = new ArrayList<String>(names);
             pending = true;
         }
-        SlimProtoService.log("server lost, others reachable: " + offered);
+        SlimProtoService.log(names.isEmpty() ? "server lost, no other server reachable"
+                : "server lost, could not carry on, others reachable: " + names);
         MAIN.post(new Runnable() {
             @Override
             public void run() {
                 show();
             }
         });
+        return true;
+    }
+
+    /** What the dialog and the notification say, besides which server failed. */
+    private static String message(List<String> names, boolean dialog) {
+        if (names.isEmpty()) {
+            return dialog ? "No other saved server can be reached from here. The app keeps looking for a few "
+                    + "minutes and carries on by itself if one can take over; you can also choose or enter a server."
+                    : "No other saved server can be reached from here. Tap to choose or enter a server.";
+        }
+        return namesText(names) + (dialog ? (names.size() == 1 ? " is" : " are") + " reachable from here, but the music "
+                + "could not be moved there automatically. Choose a server to carry on."
+                : " can be reached, but the music could not be moved there automatically. Tap to choose a server.");
     }
 
     private static String namesText(List<String> names) {
@@ -299,18 +356,19 @@ final class ServerWatch {
             ((SetupActivity) a).rescanIfIdle();
             return;
         }
+        final String text = message(names, true);
         if (dialog != null) {
-            if (dialogHost == a && dialog.isShowing()) return;
+            if (dialogHost == a && dialog.isShowing() && text.equals(dialogText)) return;
             try {
-                dialog.dismiss();   // one that belongs to a screen that is gone
+                dialog.dismiss();   // one that belongs to a screen that is gone, or that says something out of date
             } catch (RuntimeException ignored) {}
             dialog = null;
         }
         dialogHost = a;
+        dialogText = text;
         dialog = new AlertDialog.Builder(a)
-                .setTitle("Lost connection to " + lost)
-                .setMessage(namesText(names) + (names.size() == 1 ? " is" : " are") + " reachable from here. "
-                        + "Choose a server to carry on; the music picks up where it left off.")
+                .setTitle("Connection to " + lost + " failed")
+                .setMessage(text)
                 .setPositiveButton("Choose server", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
@@ -353,8 +411,8 @@ final class ServerWatch {
     private static void notifyAway(String lost, List<String> names) {
         Notification.Builder b = new Notification.Builder(app)
                 .setSmallIcon(R.drawable.ic_stat_legacylyrion)
-                .setContentTitle("Lost connection to " + lost)
-                .setContentText(namesText(names) + " can be reached. Tap to choose a server.")
+                .setContentTitle("Connection to " + lost + " failed")
+                .setContentText(message(names, false))
                 .setAutoCancel(true)
                 .setContentIntent(PendingIntent.getActivity(app, 1,
                         chooser(app, lost).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_UPDATE_CURRENT));

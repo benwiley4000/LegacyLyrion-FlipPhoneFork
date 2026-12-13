@@ -1,6 +1,8 @@
 package com.h33ted.legacylyrion;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -40,6 +42,24 @@ import java.util.Map;
  * "leave it alone"), the new player is <em>held</em>: the phone's output is muted, and status polls for that
  * player wait, so the wrong track is neither heard nor shown. The decision itself is taken at once, from
  * what the server says about the old player, without waiting for the new player to connect.
+ *
+ * <h3>Doing it by itself</h3>
+ * {@link ServerWatch} does not wait to be asked: the moment the server in use is lost and another saved server
+ * can be reached, it calls {@link #handOff}, which looks at that server first (is the old player known there,
+ * does the session on it look like the one we were playing) and only then moves the phone over. How the music
+ * is picked up depends on what Lyrion says about the old player:
+ * <ul>
+ * <li><b>Still alive</b> as far as Lyrion knows (a speaker we were controlling, or the phone itself before
+ * Lyrion has noticed it left): the same two steps Squeezer uses to move a playlist between players, the new
+ * player is synced to the old one and the old one then leaves the group. Lyrion itself starts the new player
+ * at the old one's current position, so no position of ours is involved. A speaker that is still playing is
+ * only joined, as in the manual case.</li>
+ * <li><b>Gone</b>: the track is restarted where the old player was. When that player is this phone, how far it
+ * has played since the server was last heard from is known exactly ({@link Playhead}): the connection often
+ * breaks while the rest of the track is already in the phone's buffer, so the music was still playing for
+ * some seconds after the loss, and the clock alone would put the restart in the wrong place.</li>
+ * </ul>
+ * If no saved server can take the session over, nothing is switched and {@link ServerWatch} says so.
  */
 final class ResumeSync {
     /** How long a position we saw stays usable: the last status before a loss, or a loss before a choice. */
@@ -75,9 +95,14 @@ final class ResumeSync {
         final int index, tracks;     // current playlist index (-1 if none) and playlist length
         final double elapsed, duration;   // seconds; elapsed is what it was at 'at'
         final long at;
+        // The figures of the status reply itself, kept as they were through freezing: with the phone's own
+        // playhead (ms into the stream it was playing, -1 if this is not the phone or it was not playing) they
+        // tell how far the music has really gone since, whatever the clock says.
+        final double polledElapsed;
+        final long polledAt, local;
 
         Snapshot(String key, String player, boolean playing, boolean frozen, int index, int tracks,
-                 double elapsed, double duration, long at) {
+                 double elapsed, double duration, long at, double polledElapsed, long polledAt, long local) {
             this.key = key;
             this.player = player;
             this.playing = playing;
@@ -87,6 +112,9 @@ final class ResumeSync {
             this.elapsed = elapsed;
             this.duration = duration;
             this.at = at;
+            this.polledElapsed = polledElapsed;
+            this.polledAt = polledAt;
+            this.local = local;
         }
 
         /** The same, stopped at the moment {@code when}: the position it had by then if it was playing. */
@@ -94,7 +122,45 @@ final class ResumeSync {
             double e = elapsed;
             if (playing && when > at) e += (when - at) / 1000.0;
             if (duration > 0) e = Math.min(e, duration);
-            return new Snapshot(key, player, playing, true, index, tracks, e, duration, when);
+            return new Snapshot(key, player, playing, true, index, tracks, e, duration, when, polledElapsed, polledAt, local);
+        }
+
+        /**
+         * Where the music is by now, in seconds, going by how far the phone's own player has played since this
+         * was seen ({@code localNow}, ms into its stream); -1 if that can't be told. It can't when the phone was
+         * not playing, or not playing then, or has moved on to another stream (its counter starts over), or the
+         * counter says more than the clock allows.
+         */
+        double carriedTo(long localNow, long now) {
+            if (!playing || local < 0 || localNow < 0) return -1;
+            long d = localNow - local;
+            if (d < -1000) return -1;                      // another track: the counter started over
+            if (d > (now - polledAt) + 1000) return -1;    // more than the time that passed
+            double e = polledElapsed + Math.max(0, d) / 1000.0;
+            return duration > 0 ? Math.min(e, duration) : e;
+        }
+    }
+
+    /** How far this phone's own player has played into its stream, as the service that plays the audio sees it. */
+    interface Playhead {
+        /** Milliseconds into the stream the phone is playing for this player ID, or -1 (not this phone, or not playing). */
+        long ms(String player);
+    }
+
+    private static volatile Playhead playhead;
+
+    /** The service that plays the phone's audio. */
+    static void setPlayhead(Playhead p) {
+        playhead = p;
+    }
+
+    static long localPlayhead(String player) {
+        Playhead p = playhead;
+        if (p == null) return -1;
+        try {
+            return p.ms(player);
+        } catch (RuntimeException e) {
+            return -1;
         }
     }
 
@@ -113,10 +179,14 @@ final class ResumeSync {
         if (status == null || player == null || player.length() == 0 || cmd == null) return;
         if (!"status".equals(cmd.optString(0)) || !status.has("mode")) return;
         String key = Auth.addressKey(address);
-        Snapshot s = new Snapshot(key, player, "play".equals(status.optString("mode")), false,
+        boolean playing = "play".equals(status.optString("mode"));
+        long t = now();
+        double time = Math.max(0, status.optDouble("time", 0));
+        Snapshot s = new Snapshot(key, player, playing, false,
                 status.has("playlist_cur_index") ? status.optInt("playlist_cur_index", -1) : -1,
                 status.optInt("playlist_tracks", 0),
-                Math.max(0, status.optDouble("time", 0)), Math.max(0, status.optDouble("duration", 0)), now());
+                time, Math.max(0, status.optDouble("duration", 0)), t,
+                time, t, playing ? localPlayhead(player) : -1);
         synchronized (SEEN) {
             if (SEEN.size() > 16) SEEN.clear();
             SEEN.put(slot(key, player), s);
@@ -272,6 +342,11 @@ final class ResumeSync {
      * known to the new server; in the background, as the phone's own player may still be connecting.
      */
     static void arrive(Context c, Handoff from) {
+        arrive(c, from, null, null);
+    }
+
+    /** As above; {@code given} is the plan the look at this server made, {@code where} its name if the app moved here by itself. */
+    private static void arrive(Context c, Handoff from, Plan given, String where) {
         if (from == null) return;
         final Context app = c.getApplicationContext();
         String address = Prefs.hostPort(app);
@@ -282,7 +357,7 @@ final class ResumeSync {
         if (to.equalsIgnoreCase(from.player)) return;      // the same player: Lyrion sees it reconnect, nothing to sync
         if (toPhone && !Prefs.phonePlayer(app)) return;    // no phone player over there
         // Before anything connects: from here the new player is held until the job has decided and acted
-        Job job = new Job(new LiveLms(address), new LiveEnv(app, key), from, to, hold(to, toPhone));
+        Job job = new Job(new LiveLms(address), new LiveEnv(app, key), from, to, hold(to, toPhone), given, where);
         synchronized (ResumeSync.class) {
             if (current != null) current.cancel();
             current = job;
@@ -290,6 +365,142 @@ final class ResumeSync {
         Thread t = new Thread(job, "ResumeSync");
         t.setDaemon(true);
         t.start();
+    }
+
+    // ------------------------------------------------------------------ moving on by itself
+
+    /** What {@link #handOff} found. */
+    static final int HANDED_OFF = 0, NOT_POSSIBLE = 1, TRY_AGAIN = 2;
+
+    /** Asked just before the phone moves: does the caller still want it to? (The user may have chosen a server meanwhile.) */
+    interface Gate {
+        boolean open();
+    }
+
+    /** The result of looking at a server as a place to carry the session to. */
+    static final class Probe {
+        int result = NOT_POSSIBLE;   // HANDED_OFF here means "yes, go there"
+        String why = "";
+        Plan plan;
+        Entry old;
+    }
+
+    /**
+     * The player this phone would control on this saved server, or null if there is none (the phone is not a
+     * player there and no other player is chosen). The same answer {@link Prefs#player} gives once it is in use.
+     */
+    static String targetPlayer(Context app, Servers.Server s) {
+        String id = s.player;
+        if (id == null || SlimProtoService.LEGACY_SHARED_MAC.equalsIgnoreCase(id) || SlimProtoService.isOwnMac(app, id)) {
+            if (!s.phone) return null;
+            boolean bridge = "bridge".equals(s.link) || ("auto".equals(s.link) && Prefs.isUrl(s.host));
+            String direct = SlimProtoService.directMac(app);
+            return bridge ? BridgeLink.mac(direct) : direct;
+        }
+        return id;
+    }
+
+    /**
+     * Looks at a server without touching anything: does it know the player we were using, does its session
+     * look like the one we were playing, and what would have to be done to pick it up. Never throws.
+     *
+     * {@code strict} is for moving without being asked, where a mistake would put the phone on another Lyrion
+     * server that merely remembers this phone's player from some time ago: then we must have seen the session
+     * lately, and the server must show one of the same length (and, on the same track, the same duration).
+     */
+    static Probe probe(Lms lms, Env env, Handoff from, String to, boolean strict) {
+        Probe r = new Probe();
+        try {
+            JSONObject res = lms.call("", Rpc.cmd("players", "0", "99"));
+            if (res == null) {
+                r.result = TRY_AGAIN;
+                r.why = "it gave no list of players";
+                return r;
+            }
+            JSONArray loop = res.optJSONArray("players_loop");
+            if (loop == null) loop = new JSONArray();
+            Entry old = find(loop, from.player);
+            if (old == null) {
+                r.why = from.player + " is not known there: another Lyrion server";
+                return r;
+            }
+            JSONObject st = lms.call(from.player, Rpc.cmd("status", "-", "1"));
+            Plan p = plan(old, st, loop, to, from.player, from.phone, from.seen, localPlayhead(from.player), env.now());
+            if (p.skip != null) {
+                r.why = p.skip;
+                return r;
+            }
+            if (strict) {
+                if (from.seen == null) {
+                    r.why = "no recent figures for the old player to compare with";
+                    return r;
+                }
+                if (!sameSession(from.seen, st)) {
+                    r.why = "its session is not the one we were playing";
+                    return r;
+                }
+            }
+            r.plan = p;
+            r.old = old;
+            r.result = HANDED_OFF;
+        } catch (Exception e) {
+            r.result = TRY_AGAIN;
+            r.why = String.valueOf(e);
+        }
+        return r;
+    }
+
+    /** Does this status reply describe the session we saw: as many tracks, and on the same track the same length? */
+    static boolean sameSession(Snapshot seen, JSONObject st) {
+        if (st == null || st.optInt("playlist_tracks", 0) != seen.tracks) return false;
+        int index = st.has("playlist_cur_index") ? st.optInt("playlist_cur_index", -1) : -1;
+        double duration = st.optDouble("duration", 0);
+        if (index == seen.index && seen.duration > 0 && duration > 0) return Math.abs(duration - seen.duration) <= 1.5;
+        return true;
+    }
+
+    /**
+     * The server in use has been lost: tries to carry on from this one, without asking. If it is the same
+     * Lyrion server under another address, the app switches to it and the music is picked up there (see the
+     * class description), and this returns HANDED_OFF. Otherwise nothing is changed. Blocks for a few seconds;
+     * not for the UI thread.
+     */
+    static int handOff(Context c, Servers.Server s, Gate gate) {
+        Context app = c.getApplicationContext();
+        Env env = new LiveEnv(app, s.key());
+        Handoff from = leaving(app);
+        if (from == null) {
+            env.log("nothing was being played from here: nothing to carry over");
+            return NOT_POSSIBLE;
+        }
+        if (s.key().equals(from.key)) return NOT_POSSIBLE;
+        String to = targetPlayer(app, s);
+        if (to == null) {
+            env.log(s.name + ": the phone is not a player there");
+            return NOT_POSSIBLE;
+        }
+        Probe pr = probe(new LiveLms(s.address()), env, from, to, true);
+        if (pr.result != HANDED_OFF) {
+            env.log(s.name + ": " + pr.why);
+            return pr.result;
+        }
+        if (!gate.open()) return NOT_POSSIBLE;
+        env.log("carrying on at " + s.name + " as " + pr.old.name + " is known there");
+
+        // what a chosen server gets (see SetupActivity.test), then the carrying over itself
+        Servers.activate(Prefs.get(app), s);
+        ServerWatch.reset();
+        SlimProtoService.start(app);
+        arrive(app, from, pr.plan, s.name);
+        if (to.equalsIgnoreCase(from.player)) env.say("Connected to " + s.name);   // the same player carries on by itself: no job to say so
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                Activity a = Auth.foreground();   // the screens still show the old server: start again from home
+                if (a != null) a.startActivity(new Intent(a, HomeActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+            }
+        });
+        return HANDED_OFF;
     }
 
     // ------------------------------------------------------------------ the job
@@ -404,7 +615,9 @@ final class ResumeSync {
         String skip;           // why there is nothing to carry over; null when there is
         boolean play;          // it was playing: the new player must be on and get the music going
         boolean restart;       // nothing is streaming it any more: start the track again at the saved position
+        boolean move;          // Lyrion still has the old player (the phone just left) playing: sync, unsync, as Squeezer does
         boolean live;          // something still streams the old session, so the new player joins it and stays
+        boolean measured;      // the position comes from how far the phone's own player got, not from the clock
         int index, seconds, tracks;
     }
 
@@ -414,9 +627,13 @@ final class ResumeSync {
      * playlist; only we know whether it was playing and how far in, as the server stops the player the moment
      * it disconnects. A position of ours for another track than the server's is out of date: the track
      * changed after we last looked, so the server's own figure is the better one.
+     *
+     * {@code localNow} is how far the phone's own player has played into its stream right now (-1 if it
+     * is not playing or the old player is not this phone) and {@code now} the clock: together they tell where
+     * the music has got to since the server was last heard from.
      */
     static Plan plan(Entry from, JSONObject status, JSONArray players, String toId, String fromId,
-                     boolean fromIsPhone, Snapshot seen) {
+                     boolean fromIsPhone, Snapshot seen, long localNow, long now) {
         Plan p = new Plan();
         JSONObject st = status == null ? new JSONObject() : status;
         int tracks = st.has("playlist_tracks") ? st.optInt("playlist_tracks", 0) : seen != null ? seen.tracks : 0;
@@ -427,17 +644,28 @@ final class ResumeSync {
         }
         boolean sameTrack = seen != null && seen.index == index;
         p.play = seen != null ? seen.playing : "play".equals(st.optString("mode"));
-        double at = sameTrack ? seen.elapsed : Math.max(0, st.optDouble("time", 0));
+        double at;
+        if (sameTrack) {
+            double carried = seen.carriedTo(localNow, now);
+            p.measured = carried >= 0;
+            at = p.measured ? carried : seen.elapsed;
+        } else {
+            at = Math.max(0, st.optDouble("time", 0));
+        }
         double length = sameTrack && seen.duration > 0 ? seen.duration : st.optDouble("duration", 0);
         if (length > 0 && at >= length) at = length - 1;
         p.index = index;
         p.tracks = tracks;
-        p.seconds = (int) Math.max(0, at);
+        p.seconds = (int) Math.max(0, p.measured ? Math.round(at) : at);
         // Something is still streaming the playlist if the old player is a live speaker we were only
         // controlling, or another player of its sync group is on: then syncing joins that stream.
         // The phone we just left is never "live", even if Lyrion has not noticed it going yet.
         p.live = (from.connected && !fromIsPhone) || othersActive(players, st, toId, fromId);
-        p.restart = p.play && !p.live;
+        // The phone we just left can still be on Lyrion's books as connected and playing, for the time it takes
+        // to notice the connection is gone. Lyrion then knows where it is (it carries on counting), so the new
+        // player is simply moved onto it: no position of ours needed, and nothing restarted twice.
+        p.move = p.play && !p.live && from.connected && fromIsPhone;
+        p.restart = p.play && !p.live && !p.move;
         return p;
     }
 
@@ -470,14 +698,22 @@ final class ResumeSync {
         private final Handoff from;
         private final String to;
         private final long holdId;
+        private final Plan given;       // already worked out by the look at this server before it was chosen; may be null
+        private final String where;     // the server's name when the phone moved here by itself; null when the user chose it
         private volatile boolean cancelled;
 
         Job(Lms lms, Env env, Handoff from, String to, long holdId) {
+            this(lms, env, from, to, holdId, null, null);
+        }
+
+        Job(Lms lms, Env env, Handoff from, String to, long holdId, Plan given, String where) {
             this.lms = lms;
             this.env = env;
             this.from = from;
             this.to = to;
             this.holdId = holdId;
+            this.given = given;
+            this.where = where;
         }
 
         void cancel() {
@@ -546,15 +782,19 @@ final class ResumeSync {
             // Decided now, before the phone's own player has even connected: what the old player was doing is
             // there to read already, and nothing waits on the phone for it. Whatever the answer, the new player
             // is let go as soon as it has been dealt with (here at once if the answer is to leave it be).
-            JSONObject st = lms.call(from.player, Rpc.cmd("status", "-", "1"));
-            Plan p = plan(old, st, loop, to, from.player, from.phone, from.seen);
+            Plan p = given;
+            if (p == null) {
+                JSONObject st = lms.call(from.player, Rpc.cmd("status", "-", "1"));
+                p = plan(old, st, loop, to, from.player, from.phone, from.seen, localPlayhead(from.player), env.now());
+            }
             if (p.skip != null) {
                 env.log(p.skip);
                 return;
             }
             env.log("old player at track " + (p.index + 1) + ", " + p.seconds + " s, "
                     + (p.play ? "was playing" : "was not playing") + (from.seen == null ? " (server's figures)" : "")
-                    + (p.restart ? ": restarting it" : ": joining"));
+                    + (p.measured ? " (by the phone's own player)" : "")
+                    + (p.restart ? ": restarting it" : p.move ? ": moving it" : ": joining"));
 
             // Lyrion can only play to a player that is connected, and the phone's own is only just starting.
             // (The phone we left need not be waited for: it is ours to abandon, whatever Lyrion still thinks.)
@@ -571,6 +811,15 @@ final class ResumeSync {
             }
             if (stop()) return;
 
+            if (p.move) {   // Lyrion may have noticed the old phone going since the plan was made
+                JSONArray fresh = players(end);
+                Entry again = fresh == null ? null : find(fresh, from.player);
+                if (again != null && !again.connected) {
+                    env.log("the old player has dropped off since: restarting it instead");
+                    p.move = false;
+                    p.restart = true;
+                }
+            }
             if (p.play && !target.power) lms.call(to, Rpc.cmd("power", "1"));   // a player that is off does not get the stream
             // the new player joins the old one's group, so the old player's playlist becomes its own
             lms.call(from.player, Rpc.cmd("sync", to));
@@ -590,22 +839,33 @@ final class ResumeSync {
                     lms.call(from.player, Rpc.cmd("sync", to));
                 }
             }
-            if (p.restart) lms.call(runner, restartCmd(p.index, p.seconds));
+            if (p.restart) lms.call(runner, restartCmd(p.index, restartAt(p)));
 
             // Done: the new player is playing (or standing) where the old one was. Let it be heard and seen.
             env.sleep(SETTLE_MS);
             unhold();
-            env.say(p.play ? "Carried on from " + old.name : "Synced to " + old.name);
+            String how = p.play ? "Carried on from " + old.name : "Synced to " + old.name;
+            env.say(where != null ? "Connected to " + where + ". " + how : how);
 
-            if (p.restart) {   // not part of the hold: only makes sure the restart took
+            if (p.restart || p.move) {   // not part of the hold: only makes sure it took
                 env.sleep(VERIFY_MS);
                 if (stop()) return;
                 JSONObject now = lms.call(to, Rpc.cmd("status", "-", "1"));
                 if (now != null && !"play".equals(now.optString("mode"))) {
-                    env.log("not playing yet, starting it once more");
-                    lms.call(runner, restartCmd(p.index, p.seconds));
+                    env.log(p.move ? "not playing after the move, restarting it" : "not playing yet, starting it once more");
+                    lms.call(runner, restartCmd(p.index, restartAt(p)));
                 }
             }
+        }
+
+        /**
+         * Where to restart the track. The phone's own player goes on playing what it has buffered until the
+         * new stream replaces it, so where it is now is better than where it was when the plan was made.
+         */
+        private int restartAt(Plan p) {
+            if (!p.measured || from.seen == null) return p.seconds;
+            double c = from.seen.carriedTo(localPlayhead(from.player), env.now());
+            return c < 0 ? p.seconds : Math.max(p.seconds, (int) Math.round(c));
         }
     }
 }

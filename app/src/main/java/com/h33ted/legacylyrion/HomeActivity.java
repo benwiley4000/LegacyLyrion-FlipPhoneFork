@@ -350,18 +350,7 @@ public class HomeActivity extends Activity {
     }
 
     private void startSlimProto() {
-        if (!Prefs.phonePlayer(this)) {
-            stopService(new Intent(this, SlimProtoService.class));
-            return;
-        }
-        int port = 9000;
-        try {
-            port = Integer.parseInt(Prefs.port(this));
-        } catch (Exception ignored) {}
-        Intent svc = new Intent(this, SlimProtoService.class);
-        svc.putExtra("server_ip", Prefs.host(this));
-        svc.putExtra("server_http_port", port);
-        startService(svc);
+        SlimProtoService.start(this);
     }
 
     private void hideKeyboard() {
