@@ -439,7 +439,7 @@ public class MainActivity extends Activity {
             this,
             openedFromNotification
                 ? new ZteSoftKeys.Key(KeyEvent.KEYCODE_SOFT_LEFT, "Home")
-                : new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, "Back"),
+                : new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, null, R.drawable.ic_back),
             new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
             new ZteSoftKeys.Key(KeyEvent.KEYCODE_MENU, "Options")
         );

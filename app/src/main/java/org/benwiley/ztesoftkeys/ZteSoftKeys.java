@@ -51,16 +51,29 @@ public final class ZteSoftKeys {
     public static final class Key {
         public final int keyCode;
         public final String label;
+        /** Drawable-based icon, for the existing Drawable constructor path. */
         public final Drawable icon;
+        /** Application drawable resource ID, for ZTE's SoftKeyType(int, String, int) constructor. */
+        public final int iconResourceId;
 
         public Key(int keyCode, String label) {
-            this(keyCode, label, null);
+            this(keyCode, label, (Drawable) null);
         }
 
+        /** Existing API: supply an actual Drawable. */
         public Key(int keyCode, String label, Drawable icon) {
             this.keyCode = keyCode;
             this.label = label;
             this.icon = icon;
+            this.iconResourceId = 0;
+        }
+
+        /** ZTE Launcher-style API: supply this application's R.drawable resource ID. */
+        public Key(int keyCode, String label, int iconResourceId) {
+            this.keyCode = keyCode;
+            this.label = label;
+            this.icon = null;
+            this.iconResourceId = iconResourceId;
         }
     }
 
@@ -274,7 +287,18 @@ public final class ZteSoftKeys {
 
     private static Object makeSoftKey(Api api, Key key) throws Exception {
         if (key == null) return null;
-        return api.softKeyConstructor.newInstance(key.keyCode, key.label, key.icon);
+
+        if (key.iconResourceId != 0) {
+            if (api.softKeyResourceConstructor == null) {
+                throw new NoSuchMethodException(
+                        "ZTE SoftKeyType(int, String, int) constructor is unavailable");
+            }
+            return api.softKeyResourceConstructor.newInstance(
+                    key.keyCode, key.label, key.iconResourceId);
+        }
+
+        return api.softKeyDrawableConstructor.newInstance(
+                key.keyCode, key.label, key.icon);
     }
 
     private static Api getApi() {
@@ -293,8 +317,16 @@ public final class ZteSoftKeys {
                 Class<?> managerClass = Class.forName(MANAGER_CLASS, false, loader);
                 Class<?> softKeyTypeClass = Class.forName(TYPE_CLASS, false, loader);
 
-                Constructor<?> softKeyConstructor = softKeyTypeClass.getConstructor(
+                Constructor<?> softKeyDrawableConstructor = softKeyTypeClass.getConstructor(
                         int.class, String.class, Drawable.class);
+                Constructor<?> softKeyResourceConstructor = null;
+                try {
+                    softKeyResourceConstructor = softKeyTypeClass.getConstructor(
+                            int.class, String.class, int.class);
+                } catch (NoSuchMethodException e) {
+                    // Keep the existing Drawable API usable on ZTE builds without this overload.
+                    logFailure("ZTE SoftKeyType resource-ID constructor is unavailable", e);
+                }
                 Method initSoftKey = managerClass.getMethod("initSoftKey", Context.class);
                 Method quickSet = managerClass.getMethod("quickSet", int.class,
                         softKeyTypeClass, softKeyTypeClass, softKeyTypeClass);
@@ -304,8 +336,9 @@ public final class ZteSoftKeys {
                 Method defaultControlUnSet = managerClass.getMethod("defaultControlUnSet");
                 Method deInitSoftKey = managerClass.getMethod("deInitSoftKey");
 
-                cachedApi = new Api(softKeyConstructor, initSoftKey, quickSet,
-                        quickUnSet, defaultSet, defaultControlUnSet, deInitSoftKey);
+                cachedApi = new Api(softKeyDrawableConstructor, softKeyResourceConstructor,
+                        initSoftKey, quickSet, quickUnSet, defaultSet,
+                        defaultControlUnSet, deInitSoftKey);
             } catch (Exception e) {
                 logFailure("ZTE soft-key API not available", e);
                 cachedApi = null;
@@ -344,7 +377,8 @@ public final class ZteSoftKeys {
     }
 
     private static final class Api {
-        final Constructor<?> softKeyConstructor;
+        final Constructor<?> softKeyDrawableConstructor;
+        final Constructor<?> softKeyResourceConstructor;
         final Method initSoftKey;
         final Method quickSet;
         final Method quickUnSet;
@@ -352,10 +386,12 @@ public final class ZteSoftKeys {
         final Method defaultControlUnSet;
         final Method deInitSoftKey;
 
-        Api(Constructor<?> softKeyConstructor, Method initSoftKey,
+        Api(Constructor<?> softKeyDrawableConstructor,
+            Constructor<?> softKeyResourceConstructor, Method initSoftKey,
             Method quickSet, Method quickUnSet, Method defaultSet,
             Method defaultControlUnSet, Method deInitSoftKey) {
-            this.softKeyConstructor = softKeyConstructor;
+            this.softKeyDrawableConstructor = softKeyDrawableConstructor;
+            this.softKeyResourceConstructor = softKeyResourceConstructor;
             this.initSoftKey = initSoftKey;
             this.quickSet = quickSet;
             this.quickUnSet = quickUnSet;

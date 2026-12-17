@@ -188,7 +188,7 @@ public class SetupActivity extends Activity {
             this,
             null,
             new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
-            new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, "Back")
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, null, R.drawable.ic_back)
         );
     }
 

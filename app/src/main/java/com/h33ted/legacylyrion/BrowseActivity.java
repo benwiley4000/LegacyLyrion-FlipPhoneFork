@@ -113,7 +113,7 @@ public class BrowseActivity extends Activity {
             this,
             new ZteSoftKeys.Key(KeyEvent.KEYCODE_SOFT_LEFT, "Playing"),
             new ZteSoftKeys.Key(KeyEvent.KEYCODE_DPAD_CENTER, "Select"),
-            new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, "Back")
+            new ZteSoftKeys.Key(KeyEvent.KEYCODE_BACK, null, R.drawable.ic_back)
         );
         mini.start();
     }
